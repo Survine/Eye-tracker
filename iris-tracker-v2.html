@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Iris Gaze Tracker</title>
+  <style>
+    body { margin: 0; background: #111; overflow: hidden; }
+    #canvas { position: fixed; inset: 0; }
+    #controls {
+      position: fixed; top: 12px; left: 12px;
+      background: rgba(0,0,0,0.8); color: white;
+      padding: 12px 16px; border-radius: 8px;
+      z-index: 10; display: flex; flex-direction: column; gap: 8px; font-size: 14px;
+    }
+    #controls button { padding: 6px 12px; cursor: pointer; }
+    #camWrap { position: fixed; bottom: 12px; left: 12px; z-index: 10; }
+    #video { width: 200px; transform: scaleX(-1); border: 1px solid #555; display: block; }
+    #camOverlay { position: absolute; top:0; left:0; width:200px; height:150px; transform:scaleX(-1); pointer-events:none; }
+  </style>
+</head>
+<body>
+
+<!-- Full screen canvas for gaze lines -->
+<canvas id="canvas"></canvas>
+
+<div id="controls">
+  <b>Iris Gaze Tracker</b>
+  <button onclick="startTracking()">▶ Start</button>
+  <button onclick="stopTracking()">■ Stop</button>
+  <button onclick="setBaseline()">⊕ Set Baseline (look center)</button>
+  <label>X Sensitivity: <input type="range" id="sensX" min="1" max="40" value="12"
+    oninput="sensX=+this.value; document.getElementById('svx').textContent=this.value">
+    <span id="svx">12</span></label>
+  <label>Y Sensitivity: <input type="range" id="sensY" min="1" max="80" value="30"
+    oninput="sensY=+this.value; document.getElementById('svy').textContent=this.value">
+    <span id="svy">30</span></label>
+  <div style="color:#aaa;font-size:12px;">Gaze X: <span id="gx">—</span> Y: <span id="gy">—</span></div>
+</div>
+
+<div id="camWrap">
+  <video id="video" width="200" height="150" autoplay muted playsinline></video>
+  <canvas id="camOverlay" width="200" height="150"></canvas>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script>
+  const video      = document.getElementById('video');
+  const camOverlay = document.getElementById('camOverlay');
+  const camCtx     = camOverlay.getContext('2d');
+  const canvas     = document.getElementById('canvas');
+  const c          = canvas.getContext('2d');
+
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  window.onresize = () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight; };
+
+  let smoothX = 0, smoothY = 0;
+  let baseX = 0, baseY = 0;
+  let sensX = 12, sensY = 30;
+  let faceMesh, camera;
+
+  // Iris + eye corner indices
+  const L_IRIS = 468, R_IRIS = 473;
+  const L_LEFT = 263, L_RIGHT = 362, L_TOP = 386, L_BOT = 374;
+  const R_LEFT = 33,  R_RIGHT = 133, R_TOP = 159, R_BOT = 145;
+
+  // Approximate screen positions of eyes (updated each frame)
+  // These are the 3D-projected eye positions on screen
+  let leftEyeScreen  = { x: 0, y: 0 };
+  let rightEyeScreen = { x: 0, y: 0 };
+
+  function gazeRatio(lm, irisIdx, eLeft, eRight, eTop, eBot) {
+    const iris = lm[irisIdx];
+    const cx = (lm[eLeft].x + lm[eRight].x) / 2;
+    const cy = (lm[eTop].y  + lm[eBot].y)   / 2;
+    const w  = Math.abs(lm[eLeft].x - lm[eRight].x);
+    return { x: (iris.x - cx) / w, y: (iris.y - cy) / w };
+  }
+
+  function onResults(results) {
+    // Clear cam overlay
+    camCtx.clearRect(0, 0, 200, 150);
+
+    if (!results.multiFaceLandmarks?.length) {
+      // Clear main canvas too
+      c.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+
+    const lm = results.multiFaceLandmarks[0];
+
+    // Draw iris dots on camera preview
+    for (const idx of [L_IRIS, R_IRIS]) {
+      const p = lm[idx];
+      camCtx.beginPath();
+      camCtx.arc(p.x * 200, p.y * 150, 4, 0, Math.PI * 2);
+      camCtx.fillStyle = 'lime';
+      camCtx.fill();
+    }
+
+    // Gaze ratios
+    const gL = gazeRatio(lm, L_IRIS, L_LEFT, L_RIGHT, L_TOP, L_BOT);
+    const gR = gazeRatio(lm, R_IRIS, R_LEFT, R_RIGHT, R_TOP, R_BOT);
+    const gx = (gL.x + gR.x) / 2;
+    const gy = (gL.y + gR.y) / 2;
+
+    document.getElementById('gx').textContent = gx.toFixed(3);
+    document.getElementById('gy').textContent = gy.toFixed(3);
+
+    const alpha = 0.15;
+    smoothX = smoothX * (1 - alpha) + gx * alpha;
+    smoothY = smoothY * (1 - alpha) + gy * alpha;
+
+    const W = canvas.width, H = canvas.height;
+
+    // Gaze target point on screen
+    const targetX = W/2 - (smoothX - baseX) * W * sensX;
+    const targetY = H/2 + (smoothY - baseY) * H * sensY;
+    const tx = Math.max(10, Math.min(W-10, targetX));
+    const ty = Math.max(10, Math.min(H-10, targetY));
+
+    // Map the face landmark eye positions into screen space.
+    // The face is roughly centered in the frame; we scale by screen size
+    // and offset so that the eye origins sit roughly where the person's eyes are on screen.
+    // We use the midpoint of the eye corners for each eye center.
+    const lEyeCx = (lm[L_LEFT].x + lm[L_RIGHT].x) / 2;
+    const lEyeCy = (lm[L_TOP].y  + lm[L_BOT].y)   / 2;
+    const rEyeCx = (lm[R_LEFT].x + lm[R_RIGHT].x) / 2;
+    const rEyeCy = (lm[R_TOP].y  + lm[R_BOT].y)   / 2;
+
+    // Place eye origins: mirror X (camera is mirrored display-wise),
+    // scale to a region in upper portion of screen
+    const eyeAreaW = W * 0.35;
+    const eyeAreaH = H * 0.3;
+    const eyeAreaX = W * 0.5;
+    const eyeAreaY = H * 0.18;
+
+    const lEx = eyeAreaX + (0.5 - lEyeCx) * eyeAreaW;
+    const lEy = eyeAreaY + lEyeCy * eyeAreaH;
+    const rEx = eyeAreaX + (0.5 - rEyeCx) * eyeAreaW;
+    const rEy = eyeAreaY + rEyeCy * eyeAreaH;
+
+    // ── Draw ──────────────────────────────────────────────
+    c.clearRect(0, 0, W, H);
+
+    // Draw gaze lines from each eye to the target point
+    drawGazeLine(lEx, lEy, tx, ty, '#00ffcc');
+    drawGazeLine(rEx, rEy, tx, ty, '#00ffcc');
+
+    // Eye origin dots
+    drawEyeDot(lEx, lEy);
+    drawEyeDot(rEx, rEy);
+
+    // Target dot (convergence point)
+    c.beginPath();
+    c.arc(tx, ty, 12, 0, Math.PI * 2);
+    c.fillStyle = 'rgba(255, 60, 60, 0.85)';
+    c.fill();
+
+    // Small crosshair on target
+    c.strokeStyle = 'white';
+    c.lineWidth = 1.5;
+    c.beginPath(); c.moveTo(tx-18, ty); c.lineTo(tx+18, ty); c.stroke();
+    c.beginPath(); c.moveTo(tx, ty-18); c.lineTo(tx, ty+18); c.stroke();
+  }
+
+  function drawGazeLine(x1, y1, x2, y2, color) {
+    // Gradient line: bright at eye, fades toward target
+    const grad = c.createLinearGradient(x1, y1, x2, y2);
+    grad.addColorStop(0, color);
+    grad.addColorStop(1, 'rgba(255, 60, 60, 0.9)');
+
+    c.beginPath();
+    c.moveTo(x1, y1);
+    c.lineTo(x2, y2);
+    c.strokeStyle = grad;
+    c.lineWidth = 2;
+    c.setLineDash([8, 6]);
+    c.stroke();
+    c.setLineDash([]);
+  }
+
+  function drawEyeDot(x, y) {
+    // Outer glow
+    c.beginPath();
+    c.arc(x, y, 10, 0, Math.PI * 2);
+    c.fillStyle = 'rgba(0, 255, 200, 0.15)';
+    c.fill();
+    // Inner dot
+    c.beginPath();
+    c.arc(x, y, 5, 0, Math.PI * 2);
+    c.fillStyle = '#00ffcc';
+    c.fill();
+  }
+
+  function setBaseline() {
+    baseX = smoothX;
+    baseY = smoothY;
+  }
+
+  async function startTracking() {
+    faceMesh = new FaceMesh({
+      locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults(onResults);
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    await new Promise(r => video.onloadedmetadata = r);
+    video.play();
+
+    camera = new Camera(video, {
+      onFrame: async () => { await faceMesh.send({ image: video }); },
+      width: 640, height: 480
+    });
+    camera.start();
+  }
+
+  function stopTracking() {
+    if (camera) camera.stop();
+    if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+    c.clearRect(0, 0, canvas.width, canvas.height);
+  }
+</script>
+</body>
+</html>

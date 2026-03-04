@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Iris Gaze Tracker</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; background: #111; color: white; overflow: hidden; }
+    #gazeArea { position: fixed; inset: 0; background: #1a1a1a; }
+    #dot {
+      position: absolute;
+      width: 24px; height: 24px;
+      background: red; border-radius: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+    #controls {
+      position: fixed; top: 12px; left: 12px;
+      background: rgba(0,0,0,0.8);
+      padding: 12px 16px; border-radius: 8px;
+      z-index: 10; display: flex; flex-direction: column; gap: 8px; font-size: 14px;
+    }
+    #controls button { padding: 6px 12px; cursor: pointer; }
+    #camWrap { position: fixed; bottom: 12px; left: 12px; z-index: 10; }
+    #video { width: 200px; transform: scaleX(-1); border: 1px solid #555; display: block; }
+    #overlay { position: absolute; top:0; left:0; width:200px; height:150px; transform:scaleX(-1); pointer-events:none; }
+    #hint { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); color:#444; font-size:20px; pointer-events:none; text-align:center; }
+  </style>
+</head>
+<body>
+
+<div id="gazeArea">
+  <div id="dot"></div>
+  <div id="hint">1. Click Start<br>2. Look at screen center<br>3. Click Set Baseline</div>
+</div>
+
+<div id="controls">
+  <b>Iris Gaze Tracker</b>
+  <button onclick="startTracking()">▶ Start</button>
+  <button onclick="stopTracking()">■ Stop</button>
+  <button onclick="setBaseline()">⊕ Set Baseline (look center)</button>
+  <label>X Sensitivity: <input type="range" id="sensX" min="1" max="40" value="12"
+    oninput="sensX=+this.value; document.getElementById('svx').textContent=this.value">
+    <span id="svx">12</span></label>
+  <label>Y Sensitivity: <input type="range" id="sensY" min="1" max="80" value="30"
+    oninput="sensY=+this.value; document.getElementById('svy').textContent=this.value">
+    <span id="svy">30</span></label>
+  <label><input type="checkbox" id="flipX" onchange="flipX=this.checked"> Flip X</label>
+  <label><input type="checkbox" id="flipY" onchange="flipY=this.checked"> Flip Y</label>
+  <div style="color:#aaa;font-size:12px;">
+    Gaze X: <span id="gx">—</span> &nbsp; Y: <span id="gy">—</span>
+  </div>
+</div>
+
+<div id="camWrap">
+  <video id="video" width="200" height="150" autoplay muted playsinline></video>
+  <canvas id="overlay" width="200" height="150"></canvas>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script>
+  const video   = document.getElementById('video');
+  const overlay = document.getElementById('overlay');
+  const ctx     = overlay.getContext('2d');
+  const dot     = document.getElementById('dot');
+
+  let smoothX = 0, smoothY = 0;
+  let baseX = 0, baseY = 0;
+  let sensX = 12, sensY = 30;
+  let flipX = false, flipY = false;
+  let faceMesh, camera;
+
+  // Iris centers (only available when refineLandmarks: true)
+  const L_IRIS = 468, R_IRIS = 473;
+  // Eye corners
+  const L_LEFT = 263, L_RIGHT = 362, L_TOP = 386, L_BOT = 374;
+  const R_LEFT = 33,  R_RIGHT = 133, R_TOP = 159, R_BOT = 145;
+
+  function gazeRatio(lm, irisIdx, eLeft, eRight, eTop, eBot) {
+    const iris = lm[irisIdx];
+    const cx = (lm[eLeft].x + lm[eRight].x) / 2;
+    const cy = (lm[eTop].y  + lm[eBot].y)   / 2;
+    const w  = Math.abs(lm[eLeft].x - lm[eRight].x);
+
+    // KEY FIX: normalize BOTH x and y by eye WIDTH (not height).
+    // Eye height is tiny (~3-4px) and varies with blinking — very noisy.
+    // Eye width is stable and ~3x larger, giving a clean signal for both axes.
+    return {
+      x: (iris.x - cx) / w,
+      y: (iris.y - cy) / w   // <-- w here, not h
+    };
+  }
+
+  function onResults(results) {
+    ctx.clearRect(0, 0, 200, 150);
+    if (!results.multiFaceLandmarks?.length) return;
+
+    const lm = results.multiFaceLandmarks[0];
+
+    // Draw iris dots on preview
+    for (const idx of [L_IRIS, R_IRIS]) {
+      const p = lm[idx];
+      ctx.beginPath();
+      ctx.arc(p.x * 200, p.y * 150, 4, 0, Math.PI * 2);
+      ctx.fillStyle = 'lime';
+      ctx.fill();
+    }
+
+    // Average both eyes
+    const gL = gazeRatio(lm, L_IRIS, L_LEFT, L_RIGHT, L_TOP, L_BOT);
+    const gR = gazeRatio(lm, R_IRIS, R_LEFT, R_RIGHT, R_TOP, R_BOT);
+    const gx = (gL.x + gR.x) / 2;
+    const gy = (gL.y + gR.y) / 2;
+
+    document.getElementById('gx').textContent = gx.toFixed(3);
+    document.getElementById('gy').textContent = gy.toFixed(3);
+
+    // Smooth
+    const alpha = 0.15;
+    smoothX = smoothX * (1 - alpha) + gx * alpha;
+    smoothY = smoothY * (1 - alpha) + gy * alpha;
+
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+
+    // Negate X: looking right → iris shifts toward nose → raw gx is negative → negate to fix
+    let dx = -(smoothX - baseX) * W * sensX;
+    let dy =  (smoothY - baseY) * H * sensY;
+
+    if (flipX) dx = -dx;
+    if (flipY) dy = -dy;
+
+    dot.style.left = Math.max(10, Math.min(W-10, W/2 + dx)) + 'px';
+    dot.style.top  = Math.max(10, Math.min(H-10, H/2 + dy)) + 'px';
+  }
+
+  function setBaseline() {
+    baseX = smoothX;
+    baseY = smoothY;
+    document.getElementById('hint').style.display = 'none';
+  }
+
+  async function startTracking() {
+    faceMesh = new FaceMesh({
+      locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults(onResults);
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    await new Promise(r => video.onloadedmetadata = r);
+    video.play();
+
+    camera = new Camera(video, {
+      onFrame: async () => { await faceMesh.send({ image: video }); },
+      width: 640, height: 480
+    });
+    camera.start();
+  }
+
+  function stopTracking() {
+    if (camera) camera.stop();
+    if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  }
+</script>
+</body>
+</html>
